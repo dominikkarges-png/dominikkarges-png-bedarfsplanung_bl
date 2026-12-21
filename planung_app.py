@@ -41,7 +41,7 @@ import plotly.graph_objects as go
 from plotly.colors import sample_colorscale
 import streamlit as st
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.1"
 warnings.filterwarnings("ignore", message="The 'generic' unit for NumPy timedelta", category=DeprecationWarning)
 
 # ============================================================================
@@ -69,6 +69,11 @@ MONATE = ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt",
 MONATE_LANG = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September",
                "Oktober", "November", "Dezember"]
 APP_BLAETTER = ["APP_META", "APP_MB", "APP_KW", "APP_MATERIAL", "APP_DETAIL"]
+EXTERN_NAMEN = {"BAU_VERTRAUEN": "Bauvertrauen", "INDUSTRIE_VERTRAUEN": "Industrievertrauen",
+                "PRODUKTIONSERWARTUNG": "Produktionserwartung Industrie", "BAUGENEHMIGUNGEN": "Baugenehmigungen Wohnbau",
+                "PREIS_KUNSTSTOFF": "Erzeugerpreise Kunststoff", "PRODUKTION_KUNSTSTOFFWAREN": "Produktion Kunststoffwaren",
+                "PRODUKTION_HOCHBAU": "Produktion Hochbau"}
+BEWERTUNG_TEXT = {"belastbar": "belastbar", "schwach": "Hinweis"}
 
 st.set_page_config(page_title="Absatzplanung", layout="wide",
                    initial_sidebar_state="expanded")
@@ -273,6 +278,9 @@ def lese_prognose(inhalt: bytes) -> dict:
         d = {s: xl.parse(s) for s in APP_BLAETTER}
         if "APP_ZEIT" in xl.sheet_names:
             d["APP_ZEIT"] = xl.parse("APP_ZEIT")
+        if {"APP_EXTERN", "APP_EXTERN_KORR"} <= set(xl.sheet_names):
+            d["APP_EXTERN"] = xl.parse("APP_EXTERN", dtype={"MB": str, "Reihe": str, "Monat": str})
+            d["APP_EXTERN_KORR"] = xl.parse("APP_EXTERN_KORR", dtype={"MB": str})
     return aufbereiten(d)
 
 
@@ -313,10 +321,25 @@ def aufbereiten(d: dict) -> dict:
         zeit["Menge_kg"] = pd.to_numeric(zeit["Menge_kg"], errors="coerce").fillna(0.0)
     else:
         zeit = None
+    extern = None
+    if d.get("APP_EXTERN") is not None and d.get("APP_EXTERN_KORR") is not None and len(d["APP_EXTERN_KORR"]):
+        er, ek = d["APP_EXTERN"].copy(), d["APP_EXTERN_KORR"].copy()
+        er["MB"] = er["MB"].astype(str).str.replace(r"\.0$", "", regex=True)
+        ek["MB"] = ek["MB"].astype(str).str.replace(r"\.0$", "", regex=True)
+        er["Monat"] = pd.PeriodIndex(er["Monat"].astype(str), freq="M").to_timestamp()
+        for c in ("Faktor", "Bewertung", "Korrelation", "Vorlauf_Monate", "Nutzbarer_Vorlauf_Monate", "r_einfach",
+                  "Signal_Absatz", "Wirkt_auf_Absatzmonat", "Messgroesse", "p_korrigiert", "p_Familie",
+                  "Verzug_Monate", "Bestaetigt_Laeufe", "Am_Suchrand", "Vorzeichen_wie_einfach"):
+            if c not in ek.columns:
+                ek[c] = np.nan
+        ek["Bewertung"] = ek["Bewertung"].fillna("nicht bewertbar").astype(str)
+        for c in ("Wert", "VJ"):
+            er[c] = pd.to_numeric(er[c], errors="coerce")
+        extern = dict(reihen=er, korr=ek)
     return dict(meta=meta, mbinfo=mbinfo.set_index("MB").reindex(reihenfolge), prog=prog.loc[reihenfolge],
                 bu=bu.loc[reihenfolge], bo=bo.loc[reihenfolge], ist=ist.loc[reihenfolge],
                 vj=vj.loc[reihenfolge].fillna(0.0), ges=g, W=W, monat=monat, monate=monate, n_kw=n_kw,
-                mat=mat, det=det, zeit=zeit, mbs=list(reihenfolge))
+                mat=mat, det=det, zeit=zeit, mbs=list(reihenfolge), extern=extern)
 
 
 @st.cache_data(show_spinner=False, max_entries=2)
@@ -342,6 +365,60 @@ def lese_planstand(inhalt: bytes) -> dict:
 # ============================================================================
 # DEMODATEN (synthetisch, ohne Kundenbezug)
 # ============================================================================
+def _demo_extern(mbs: list, rng) -> tuple:
+    """Synthetische Marktindikatoren: zwei Marktbereiche folgen einem Indikator mit Vorlauf, der Rest nicht."""
+    mon = pd.period_range("2016-01", "2026-09", freq="M")
+    n = len(mon) + 24
+    fak = {}
+    for fid in EXTERN_NAMEN:
+        z = np.convolve(rng.normal(0, 1, n), np.ones(9) / 3, mode="same")
+        fak[fid] = np.cumsum(z * 0.6) * (0.8 if fid.startswith("PRE") else 1.0)
+    bezug = {mbs[0]: ("PRODUKTIONSERWARTUNG", 5, 0.85), mbs[1]: ("BAU_VERTRAUEN", 7, 0.7)}
+    fvj = {fid: pd.Series(fak[fid], index=pd.period_range(mon[0] - 24, periods=n, freq="M")).diff(12)
+           for fid in EXTERN_NAMEN}
+    reihen, korr = [], []
+    for mb in mbs + ["GESAMT"]:
+        fid0, L0, st0 = bezug.get(mb, (None, 0, 0))
+        vj = rng.normal(0, 0.05, len(mon))
+        if fid0:
+            f = fvj[fid0].shift(L0).reindex(mon).to_numpy()
+            f = (f - np.nanmean(f)) / np.nanstd(f) * 0.06
+            vj = st0 * f + (1 - st0) * vj
+        vj = pd.Series(vj, index=mon).rolling(3, min_periods=1).mean().to_numpy()
+        lvl = 1000 * np.cumprod(1 + vj / 12)
+        reihen.append(pd.DataFrame({"MB": mb, "Reihe": "ABSATZ", "Monat": mon.astype(str), "Wert": lvl, "VJ": vj}))
+        for fid, name in EXTERN_NAMEN.items():
+            x = fak[fid][24:24 + len(mon)]
+            x = x + 2 * np.sin(np.arange(len(mon)) / 6.0) * (fid != fid0)
+            xv = pd.Series(x, index=mon) - pd.Series(x, index=mon).shift(12)
+            reihen.append(pd.DataFrame({"MB": mb, "Reihe": fid, "Monat": mon.astype(str),
+                                        "Wert": x, "VJ": xv.to_numpy()}))
+            yv = pd.Series(vj, index=mon)
+            prof = {f"r_L{L:02d}": float(pd.concat([yv, xv.shift(L)], axis=1).dropna().corr().iloc[0, 1])
+                    for L in range(13)}
+            prof.update({f"rp_L{L:02d}": (prof[f"r_L{L:02d}"] * 0.9 if L >= 1 else np.nan) for L in range(13)})
+            best = max(range(1, 13), key=lambda L: abs(prof[f"rp_L{L:02d}"]))
+            r = prof[f"rp_L{best:02d}"]
+            bew = ("belastbar" if fid == fid0 and abs(r) > 0.5 else "schwach" if fid == fid0 or abs(r) > 0.55
+                   else "kein belastbarer Zusammenhang")
+            sig = float(xv.dropna().iloc[-1])
+            korr.append(dict(MB=mb, Faktor_ID=fid, Faktor=name, Abdeckung_Menge=0.95, Verzug_Monate=0,
+                             Messgroesse="Differenz in Punkten", Vorlauf_Monate=best, Nutzbarer_Vorlauf_Monate=best,
+                             Korrelation=r, r_einfach=prof[f"r_L{best:02d}"], r_gleichlaufend=prof["r_L00"],
+                             r_Haelfte_1=r * 1.05, r_Haelfte_2=r * 0.92, Monate=len(mon) - 14,
+                             p_korrigiert=0.004 if bew == "belastbar" else 0.03 if bew == "schwach" else 0.4,
+                             r_ohne_2020_2022=r * 0.9, Robust="ja",
+                             Zusammenhang="gleichlaeufig" if r > 0 else "gegenlaeufig", Bewertung=bew,
+                             Faktor_letzter_Monat=str(mon[-1]), Faktor_Veraenderung_Vorjahr=sig,
+                             Wirkt_auf_Absatzmonat=str(mon[-1] + best),
+                             Signal_Absatz=("" if bew.startswith("kein") else
+                                            "ueber Vorjahr" if np.sign(sig) * np.sign(r) > 0 else "unter Vorjahr"),
+                             Bestaetigt_Laeufe=3 if bew == "belastbar" else 1 if bew == "schwach" else 0,
+                             p_Familie=min(1.0, (0.004 if bew == "belastbar" else 0.03 if bew == "schwach" else 0.4) * 7),
+                             Vorzeichen_wie_einfach="ja", Am_Suchrand="nein", **prof))
+    return pd.concat(reihen, ignore_index=True), pd.DataFrame(korr)
+
+
 @st.cache_data(show_spinner=False)
 def demo_daten() -> dict:
     rng = np.random.default_rng(42)
@@ -417,7 +494,8 @@ def demo_daten() -> dict:
                          ("Daten_SHA256", "demo"), ("Erstellt", "2026-10-30 08:00"), ("Zeitachse", "Fakturadatum"),
                          ("Einheit", "KG"), ("Fehler_4W_Gesamt", "0.084"), ("Fehler_4W_Vorjahresmethode", "0.142"),
                          ("Bias_Gesamt", "0.011")], columns=["Schluessel", "Wert"])
-    return aufbereiten({"APP_META": meta, "APP_MB": pd.DataFrame(mbz),
+    er, ek = _demo_extern(list(mbs), rng)
+    return aufbereiten({"APP_META": meta, "APP_MB": pd.DataFrame(mbz), "APP_EXTERN": er, "APP_EXTERN_KORR": ek,
                         "APP_KW": pd.DataFrame(kw, columns=["MB", "KW_Start", "Typ", "Menge_kg", "Band_unten_kg",
                                                            "Band_oben_kg"]),
                         "APP_MATERIAL": pd.DataFrame(mat), "APP_DETAIL": pd.DataFrame(det), "APP_ZEIT": zeit})
@@ -573,7 +651,7 @@ def ablehnen(D, mb, kommentar):
 # Prognoseguete: Genauigkeit = 100 % minus mittlere Abweichung je 4-Wochen-Block im Backtest
 GUETE_HILFE = ("Wie gut das Modell bisher getroffen hat. Getestet wird so: Das Modell rechnet die letzten 26 "
                "Wochen nur mit Daten von davor, dann wird mit dem echten Absatz verglichen. 85 % heißt: im Schnitt "
-               "15 % daneben je 4 Wochen. 🟢 ab 80 % hoch, 🟡 ab 65 % mittel, 🔴 darunter gering.")
+               "15 % daneben je 4 Wochen. Ab 80 % hoch, ab 65 % mittel, darunter gering.")
 HILFE = {
     "plan6": "Summe Ihres Plans für die nächsten 26 Wochen in Tonnen. Darunter: Abweichung zur Modellprognose.",
     "vj": "Plan der nächsten 6 Monate gegen dieselben Wochen im Vorjahr. +5 % heißt: 5 % mehr als im Vorjahr.",
@@ -585,7 +663,7 @@ HILFE = {
     "planmonat": "Planwert in Tonnen. Vorbelegt mit der Modellprognose, bei Sonderwissen überschreiben.",
     "begruendung": "Pflicht, sobald Sie vom Modell abweichen. Kurz: Was wissen Sie, was das Modell nicht weiß? "
                    "Zum Beispiel Neukunde, Projekt, Preiserhöhung.",
-    "pflicht": "⛔ = Begründung fehlt, ohne sie kein Einreichen. ✅ = Begründung vorhanden.",
+    "pflicht": "„fehlt“: Plan weicht vom Modell ab, aber die Begründung ist leer. Ohne Begründung kein Einreichen.",
     "bias": "Lag das Modell im Test eher zu hoch oder zu niedrig? +5 % heißt: im Schnitt 5 % zu hoch.",
     "drift": "Warnsignal: Das Modell lag in den letzten 13 Wochen dauerhaft in eine Richtung daneben. "
              "Dann den Plan besonders mit dem Markt abgleichen.",
@@ -1482,27 +1560,30 @@ def seite_planung():
     ist_sp = [f"Ist {monat_label(m)}" for m in hm]
     plan_sp = [f"{monat_label(m)}{' (1 KW)' if D['n_kw'][m] < 4 else ''}" for m in D["monate"]]
     df = pd.DataFrame({"MB": mbs, "Modellgüte": [
-        f"{GUETE_PUNKT.get(guete_label(genauigkeit_mb(D, m)), '')} {genauigkeit_mb(D, m) * 100:.0f} %"
+        f"{GUETE_PUNKT.get(guete_label(genauigkeit_mb(D, m)), '')} {genauigkeit_mb(D, m) * 100:.0f} % "
+        f"{guete_label(genauigkeit_mb(D, m))}"
         if np.isfinite(genauigkeit_mb(D, m)) else "n/a" for m in mbs]})
     for m, sp in zip(hm, ist_sp):
         df[sp] = (hist.loc[mbs, m] / T).round(1).values
     for m, sp in zip(D["monate"], plan_sp):
         df[sp] = (plan_m.loc[mbs, m] / T).round(1).values
-    # Abweichung und Begruendungspflicht in einer Spalte: "+5,8 % ⛔" fehlt, "+5,8 % ✅" vorhanden
-    df["zu Modell"] = [
-        f"{abweichung(D, mb) * 100:+.1f} %".replace(".", ",")
-        + (" ⛔" if braucht_begruendung(D, mb) else (" ✅" if geaendert(D, mb) else "")) for mb in mbs]
+    df["Plan 6 M"] = (ss["plan"].loc[mbs].sum(axis=1) / T).round(1).values
+    df["zu Modell"] = [abweichung(D, mb) * 100 for mb in mbs]
+    df["Pflicht"] = ["⛔ fehlt" if braucht_begruendung(D, mb) else ("" if not geaendert(D, mb) else "✅ ok")
+                     for mb in mbs]
     df["Begründung"] = st_.loc[mbs, "Begruendung"].astype(str).values
-    cfg = {"MB": st.column_config.TextColumn(pinned=True, width=46, disabled=True),
-           "Modellgüte": st.column_config.TextColumn(width=78, disabled=True, help=GUETE_HILFE),
-           "zu Modell": st.column_config.TextColumn("zu Modell", disabled=True, width=92,
-                                                    help=HILFE["zu_modell"] + " " + HILFE["pflicht"]),
-           "Begründung": st.column_config.TextColumn("Begründung ✎ Pflicht", width=200, max_chars=400,
+    cfg = {"MB": st.column_config.TextColumn(pinned=True, width=50, disabled=True),
+           "Modellgüte": st.column_config.TextColumn(width=118, disabled=True, help=GUETE_HILFE),
+           "Plan 6 M": st.column_config.NumberColumn(format="%.1f", disabled=True, width=74, help=HILFE["plan6"]),
+           "zu Modell": st.column_config.NumberColumn(format="%+.1f %%", disabled=True, width=78,
+                                                      help=HILFE["zu_modell"]),
+           "Pflicht": st.column_config.TextColumn("Pflicht", width=78, disabled=True, help=HILFE["pflicht"]),
+           "Begründung": st.column_config.TextColumn("Begründung (Pflicht bei Änderung)", width=230, max_chars=400,
                                                      disabled=not darf_ansicht, help=HILFE["begruendung"])}
     for sp in ist_sp:
-        cfg[sp] = st.column_config.NumberColumn(sp, format="%.1f", disabled=True, width=64, help=HILFE["ist"])
+        cfg[sp] = st.column_config.NumberColumn(sp, format="%.1f", disabled=True, width=72, help=HILFE["ist"])
     for sp in plan_sp:
-        cfg[sp] = st.column_config.NumberColumn(sp, format="%.1f", min_value=0.0, step=0.1, width=74,
+        cfg[sp] = st.column_config.NumberColumn(sp, format="%.1f", min_value=0.0, step=0.1, width=76,
                                                 disabled=not darf_ansicht, help=HILFE["planmonat"])
     # Nur Zahlenspalten färben: Styler auf Textspalten blockiert die Eingabe im data_editor
     stil = df.style.apply(lambda c: [IST_STIL] * len(c), subset=ist_sp)
@@ -1787,21 +1868,258 @@ def tab_guete(D, mb):
 
 
 # ============================================================================
-# SEITE: EXTERNE FAKTOREN (folgt)
+# SEITE: EXTERNE FAKTOREN
 # ============================================================================
+def _r(x) -> str:
+    return "n/a" if x is None or not np.isfinite(_zahl(x)) else f"{_zahl(x):+.2f}".replace(".", ",")
+
+
+def _monat_txt(p) -> str:
+    try:
+        t = pd.Period(str(p), freq="M")
+        return f"{MONATE_LANG[t.month - 1]} {t.year}"
+    except Exception:
+        return str(p)
+
+
+def _mb_name(mb: str) -> str:
+    return "alle Marktbereiche" if mb == "GESAMT" else f"MB {mb}"
+
+
+def extern_satz(r: pd.Series) -> str:
+    """Regelbasierte Aussage in Klartext (keine KI, keine Daten nach aussen)."""
+    L = int(_zahl(r["Vorlauf_Monate"]))
+    mon = "Monat" if L == 1 else "Monate"
+    staerker = "stärker" if _zahl(r["Korrelation"]) > 0 else "schwächer"
+    s = (f"<b>{h(r['Faktor'])}</b> läuft <b>{h(_mb_name(r['MB']))}</b> um <b>{L} {mon}</b> voraus: Zieht der "
+         f"Indikator gegenüber Vorjahr an, entwickelt sich der Absatz rund {L} {mon} später {staerker} als bisher "
+         f"(Zusammenhang {_r(r['Korrelation'])}, {BEWERTUNG_TEXT.get(r['Bewertung'], r['Bewertung'])}).")
+    if str(r.get("Vorzeichen_wie_einfach", "")) == "nein":
+        s += " Im einfachen Vergleich zeigt sich die Gegenrichtung, daher mit Vorsicht lesen."
+    sig = {"steigend": "über", "ueber Vorjahr": "über", "fallend": "unter", "unter Vorjahr": "unter"}.get(
+        str(r.get("Signal_Absatz", "")))
+    if sig and str(r.get("Wirkt_auf_Absatzmonat", "")) not in ("", "nan"):
+        s += (f" Sein aktueller Stand spricht für Absatz <b>{sig} Vorjahr</b> im "
+              f"{_monat_txt(r['Wirkt_auf_Absatzmonat'])}.")
+    return s
+
+
+def chart_extern_matrix(korr: pd.DataFrame, mbs: list, hoehe=None, alle: bool = True):
+    faktoren = list(dict.fromkeys(korr["Faktor"]))
+    zeilen = [m for m in mbs if m in set(korr["MB"])] + (["GESAMT"] if "GESAMT" in set(korr["MB"]) else [])
+    z, txt, hov = [], [], []
+    for mb in zeilen:
+        zr, tr, hr = [], [], []
+        for f in faktoren:
+            r = korr[(korr["MB"] == mb) & (korr["Faktor"] == f)]
+            if r.empty:
+                zr.append(np.nan); tr.append(""); hr.append("")
+                continue
+            r = r.iloc[0]
+            sig = r["Bewertung"] in BEWERTUNG_TEXT
+            k = _zahl(r.get("Korrelation"))
+            Lm = _zahl(r.get("Vorlauf_Monate"))
+            zeigen = np.isfinite(k) and (alle or sig)
+            zr.append(k if zeigen else np.nan)
+            tr.append((f"{int(Lm)} M" if np.isfinite(Lm) else "") + (" ●" if r["Bewertung"] == "belastbar"
+                      else " ○" if r["Bewertung"] == "schwach" else "") if zeigen else "")
+            hr.append(f"{_mb_name(mb)} | {f}<br>{r['Bewertung']}"
+                      + (f"<br>Vorlauf {int(_zahl(r['Vorlauf_Monate']))} Monate, Zusammenhang {_r(k)}"
+                         if np.isfinite(k) else ""))
+        z.append(zr); txt.append(tr); hov.append(hr)
+    skala = [[0, ROT], [0.5, "#FFFFFF"], [1, NAVY]]
+    xbeschr = [f.replace(" ", "<br>", 1) if len(f) > 14 else f for f in faktoren]
+    fig = go.Figure(go.Heatmap(z=z, x=xbeschr, y=[_mb_name(m).replace("alle Marktbereiche", "Gesamt") for m in zeilen],
+                               text=txt, texttemplate="%{text}", textfont=dict(size=12), zmin=-1, zmax=1, zmid=0,
+                               colorscale=skala, customdata=hov, hovertemplate="%{customdata}<extra></extra>",
+                               xgap=3, ygap=3, colorbar=dict(title="Zusammenhang", thickness=10, len=0.8)))
+    fig = layout(fig, hoehe or max(260, 34 * len(zeilen) + 90), y_titel="", legende=False)
+    fig.update_yaxes(autorange="reversed", tickformat="", showgrid=False)
+    fig.update_xaxes(side="top", tickangle=0)
+    fig.update_layout(hovermode="closest")
+    return fig
+
+
+def chart_extern_verlauf(er: pd.DataFrame, mb: str, fid: str, name: str, L: int, vj: bool, prozent: bool,
+                         hoehe=380):
+    a = er[(er["MB"] == mb) & (er["Reihe"] == "ABSATZ")].sort_values("Monat")
+    f = er[(er["MB"] == mb) & (er["Reihe"] == fid)].sort_values("Monat").copy()
+    sp = "VJ" if vj else "Wert"
+    if vj and prozent:
+        f["VJ"] = f["VJ"] * 100
+    fig = go.Figure()
+    ende_ist = a.dropna(subset=[sp])["Monat"].max()
+    fx = f["Monat"] + pd.DateOffset(months=L)
+    fig.add_trace(go.Scatter(x=fx, y=f[sp], name=f"{name}" + (f", um {L} Monate verschoben" if L else ""),
+                             yaxis="y2", line=dict(color=MITTEL, width=2, dash="dot"),
+                             hovertemplate=("%{y:+.1f}" + (" %" if prozent else " Pkt.") if vj else "%{y:.1f}")
+                             + "<extra>" + h(name) + "</extra>"))
+    ay = a[sp] * (100 if vj else 1 / T)
+    fig.add_trace(go.Scatter(x=a["Monat"], y=ay, name=f"Absatz {_mb_name(mb)}", line=dict(color=NAVY, width=2.6),
+                             hovertemplate=("%{y:+.1f} %" if vj else "%{y:,.0f} t") + "<extra>Absatz</extra>"))
+    if pd.notna(ende_ist) and fx.max() > ende_ist:
+        fig.add_vrect(x0=ende_ist, x1=fx.max(), fillcolor=LILA, opacity=0.6, line_width=0, layer="below",
+                      annotation_text="Signal für die kommenden Monate", annotation_position="top left",
+                      annotation_font=dict(size=11, color=NAVY))
+    fig = layout(fig, hoehe, y_titel="Absatz: Veränderung zum Vorjahr in %" if vj else "Absatz in t")
+    einheit = (("Indikator: Veränderung zum Vorjahr in " + ("%" if prozent else "Punkten")) if vj
+               else "Indikatorwert")
+    fig.update_layout(yaxis2=dict(overlaying="y", side="right", showgrid=False, title=einheit, tickformat="+.0f" if vj
+                                  else ",.0f", title_font=dict(size=12, color=GRAU), zeroline=False),
+                      hovermode="x unified")
+    if vj:
+        fig.add_hline(y=0, line=dict(color=HELLGRAU, width=1))
+        a1 = float(np.nanmax(np.abs(ay))) if len(ay.dropna()) else 1.0
+        a2 = float(np.nanmax(np.abs(f[sp]))) if len(f[sp].dropna()) else 1.0
+        fig.update_layout(yaxis=dict(range=[-a1 * 1.1, a1 * 1.1]), yaxis2=dict(range=[-a2 * 1.1, a2 * 1.1]))
+    fig.update_yaxes(tickformat=",.0f" if not vj else "+.0f", selector=dict(overlaying=None))
+    deutsche_zeitachse(fig, a["Monat"].min(), max(fx.max(), a["Monat"].max()))
+    fig.update_xaxes(hoverformat="%b %Y")
+    return fig
+
+
+def _lmax(r) -> int:
+    ks = [int(c[3:]) for c in r.index if str(c).startswith("r_L") and str(c)[3:].isdigit()]
+    return max(ks) if ks else 12
+
+
+def chart_vorlaufprofil(r: pd.Series, hoehe=300):
+    L = list(range(_lmax(r) + 1))
+    einf = [_zahl(r.get(f"r_L{k:02d}")) for k in L]
+    part = [_zahl(r.get(f"rp_L{k:02d}")) for k in L]
+    vz = int(_zahl(r.get("Verzug_Monate")) if np.isfinite(_zahl(r.get("Verzug_Monate"))) else 0)
+    best = int(_zahl(r.get("Vorlauf_Monate"))) if np.isfinite(_zahl(r.get("Vorlauf_Monate"))) else None
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=L, y=einf, name="einfacher Zusammenhang", marker_color=HELL,
+                         hovertemplate="%{x} Monate: %{y:+.2f}<extra>einfach</extra>"))
+    fig.add_trace(go.Bar(x=L, y=part, name="Zusatzinformation über die Absatzhistorie hinaus",
+                         marker_color=[NAVY if k == best else MITTEL for k in L],
+                         hovertemplate="%{x} Monate: %{y:+.2f}<extra>Zusatzinformation</extra>"))
+    if vz >= 0:
+        fig.add_vrect(x0=-0.5, x1=vz + 0.5, fillcolor=ZUSATZ, opacity=0.7, line_width=0, layer="below",
+                      annotation_text="zu spät veröffentlicht", annotation_position="top left",
+                      annotation_font=dict(size=10, color=GRAU))
+    fig = layout(fig, hoehe, y_titel="Zusammenhang")
+    fig.update_layout(barmode="group", bargap=0.25, hovermode="closest")
+    fig.update_yaxes(range=[-1, 1], tickformat="+.1f", zeroline=True, zerolinecolor=HELLGRAU)
+    fig.update_xaxes(title="Vorlauf des Indikators in Monaten", tickvals=L, title_font=dict(size=12, color=GRAU))
+    return fig
+
+
 def seite_extern():
     D = ss.get("D")
     if D is None:
         return keine_daten()
-    kopf("Externe Faktoren", "Korrelation des Absatzes mit externen Treibern je Marktbereich", D)
+    kopf("Externe Faktoren", "Welche Marktindikatoren dem Absatz vorauslaufen", D)
+    ext = D.get("extern")
+    if not ext:
+        with st.container(border=True):
+            st.markdown(
+                "<div class='wp-leer'><div class='wp-gross'>Keine externen Faktoren in dieser Datei</div>"
+                "<p class='wp-satz' style='max-width:46rem'>Die Analyse erscheint, wenn die Prognose mit "
+                "System 1.2 oder neuer und einer aktuellen Faktordatei im Ordner „02. Externe Faktoren“ "
+                "gerechnet wurde.</p></div>", unsafe_allow_html=True)
+        return
+    korr, er = ext["korr"], ext["reihen"]
+    korr = korr.assign(Faktor=korr["Faktor"].fillna(korr["Faktor_ID"].map(EXTERN_NAMEN)))
+    treffer = korr[korr["Bewertung"].isin(BEWERTUNG_TEXT)].copy()
+    treffer["_o"] = treffer["Bewertung"].map({"belastbar": 0, "schwach": 1})
+    treffer["_k"] = -treffer["Korrelation"].abs()
+    treffer = treffer.sort_values(["_o", "_k"])
+    ohne = [m for m in D["mbs"] if m not in set(treffer["MB"])]
+
+    saetze = [extern_satz(r) for _, r in treffer[treffer["MB"] != "GESAMT"].head(3).iterrows()]
+    t_mb = treffer[treffer["MB"] != "GESAMT"]
+    n_b, n_h = int((t_mb["Bewertung"] == "belastbar").sum()), int((t_mb["Bewertung"] == "schwach").sum())
+    saetze.append(f"<b>{n_b}</b> belastbare Zusammenhänge und <b>{n_h}</b> Hinweise; "
+                  + (f"ohne verwertbaren Indikator: {mb_text(ohne)}." if ohne else "jeder Marktbereich hat mindestens einen Indikator."))
+    if not saetze[:-1]:
+        saetze.insert(0, "Derzeit läuft kein Indikator dem Absatz verlässlich voraus. Die Prognose stützt sich "
+                         "auf die Absatzhistorie.")
+    saetze.append("Analyse zur Einordnung: Die Prognose bleibt unverändert, bis ein Indikator im Modelltest "
+                  "die Modellgüte messbar verbessert.")
+    st.markdown("<div class='wp-kern'><div class='wp-kern-titel'>Kernaussagen</div><div class='wp-kern-grid'>"
+                + "".join(f"<p class='wp-satz'>{x}</p>" for x in saetze) + "</div></div>", unsafe_allow_html=True)
+
     with st.container(border=True):
+        st.markdown("**Übersicht je Marktbereich und Indikator**")
+        ansicht = st.radio("Anzeige", ["Alle gemessenen Zusammenhänge", "Nur belastbare und Hinweise"],
+                           horizontal=True, key="ext_matrix", label_visibility="collapsed")
+        st.markdown("<span class='wp-hinweis'>Farbe = Richtung und Stärke des stärksten Zusammenhangs je Feld "
+                    "(blau gleichläufig, rot gegenläufig), Zahl = Vorlauf in Monaten, ● = belastbar, ○ = Hinweis. "
+                    "Felder ohne Zeichen sind gemessen, aber statistisch nicht abgesichert. Leer = keine Daten "
+                    "für die Länder dieses Marktbereichs.</span>", unsafe_allow_html=True)
+        st.plotly_chart(chart_extern_matrix(korr, D["mbs"], alle=ansicht.startswith("Alle")),
+                        use_container_width=True, config=PLOT_CFG)
+
+    with st.container(border=True):
+        st.markdown("**Markt und Absatz im Vergleich**")
+        mb_opt = [m for m in D["mbs"] if m in set(korr["MB"])] + (["GESAMT"] if "GESAMT" in set(korr["MB"]) else [])
+        start_mb = treffer["MB"].iloc[0] if len(treffer) else mb_opt[0]
+        c1, c2, c3 = st.columns([1, 1.4, 1])
+        mb = c1.selectbox("Marktbereich", mb_opt, index=mb_opt.index(start_mb) if start_mb in mb_opt else 0,
+                          format_func=lambda m: "Gesamt" if m == "GESAMT" else f"MB {m}", key="ext_mb")
+        km = korr[korr["MB"] == mb].copy()
+        km["_o"] = km["Bewertung"].map({"belastbar": 0, "schwach": 1}).fillna(2)
+        km["_k"] = -km["Korrelation"].abs().fillna(0)
+        km = km.sort_values(["_o", "_k"])
+        fnamen = list(km["Faktor"])
+        fname = c2.selectbox("Indikator", fnamen, key=f"ext_f_{mb}",
+                             format_func=lambda f: f + {"belastbar": "  (belastbar)", "schwach": "  (Hinweis)"}.get(
+                                 km.loc[km["Faktor"] == f, "Bewertung"].iloc[0], ""))
+        r = km[km["Faktor"] == fname].iloc[0]
+        best = int(_zahl(r["Vorlauf_Monate"])) if np.isfinite(_zahl(r.get("Vorlauf_Monate"))) else 0
+        darst = c3.radio("Darstellung", ["Veränderung zum Vorjahr", "Niveau"], horizontal=True, key="ext_darst")
+        L = st.slider("Indikator um Monate nach vorn verschieben", 0, _lmax(r), min(best, _lmax(r)), key=f"ext_L_{mb}_{r['Faktor_ID']}",
+                      help="Mit dem gefundenen Vorlauf liegen beide Linien übereinander, wenn der Zusammenhang trägt.")
+        mg = str(r.get("Messgroesse", ""))
+        if mg in ("", "nan"):
+            fv = er.loc[(er["MB"] == mb) & (er["Reihe"] == r["Faktor_ID"]), "VJ"].abs()
+            prozent = bool(fv.median() < 1.5) if len(fv.dropna()) else False
+        else:
+            prozent = "%" in mg
+        st.plotly_chart(chart_extern_verlauf(er, mb, r["Faktor_ID"], fname, L, darst.startswith("Ver"), prozent),
+                        use_container_width=True, config=PLOT_CFG)
+
+        k1, k2 = st.columns([1.5, 1])
+        with k1:
+            st.markdown("**Vorlaufprofil**")
+            st.plotly_chart(chart_vorlaufprofil(r), use_container_width=True, config=PLOT_CFG)
+        with k2:
+            bew = str(r["Bewertung"])
+            farbe = {"belastbar": GRUEN, "schwach": ORANGE}.get(bew, GRAU)
+            st.markdown(f"<div class='wp-gross' style='color:{farbe}'>{h(BEWERTUNG_TEXT.get(bew, bew).capitalize())}</div>",
+                        unsafe_allow_html=True)
+            if bew in BEWERTUNG_TEXT:
+                st.markdown(f"<p class='wp-satz'>{extern_satz(r)}</p>", unsafe_allow_html=True)
+            zeilen = [("Vorlauf", f"{best} Monate" if np.isfinite(_zahl(r.get('Vorlauf_Monate'))) else "n/a"),
+                      ("davon nutzbar nach Veröffentlichung", f"{int(_zahl(r['Nutzbarer_Vorlauf_Monate']))} Monate"
+                       if np.isfinite(_zahl(r.get("Nutzbarer_Vorlauf_Monate"))) else "n/a"),
+                      ("Zusatzinformation", _r(r.get("Korrelation"))),
+                      ("einfacher Zusammenhang", _r(r.get("r_einfach"))),
+                      ("1. und 2. Hälfte der Historie", f"{_r(r.get('r_Haelfte_1'))} | {_r(r.get('r_Haelfte_2'))}"),
+                      ("ohne 2020 bis 2022", _r(r.get("r_ohne_2020_2022"))),
+                      ("Zufallswahrscheinlichkeit (alle Indikatoren)", pct(
+                          _zahl(r.get("p_Familie")) if np.isfinite(_zahl(r.get("p_Familie")))
+                          else min(1.0, _zahl(r.get("p_korrigiert")) * korr["Faktor_ID"].nunique()), False, 1)),
+                      ("Länderabdeckung der Menge", pct(_zahl(r.get("Abdeckung_Menge")), False, 0)),
+                      ("in früheren Läufen bestätigt", f"{int(_zahl(r.get('Bestaetigt_Laeufe')) or 0)}×"
+                       if np.isfinite(_zahl(r.get("Bestaetigt_Laeufe"))) else "n/a")]
+            if str(r.get("Am_Suchrand", "")) == "ja":
+                zeilen.append(("Hinweis", "Maximum am Rand des Suchbereichs, eher Zyklus als Vorlauf"))
+            st.markdown("<table style='width:100%;font-size:.92rem'>" + "".join(
+                f"<tr><td style='color:{GRAU};padding:.15rem 0'>{h(a)}</td><td style='text-align:right'><b>{h(b)}</b>"
+                f"</td></tr>" for a, b in zeilen) + "</table>", unsafe_allow_html=True)
+    with st.expander("So wird gerechnet"):
         st.markdown(
-            "<div class='wp-leer'><div class='wp-gross'>In Vorbereitung</div>"
-            "<p class='wp-satz' style='max-width:46rem'>Hier folgt die Analyse externer Einflussgrößen je "
-            "Marktbereich: Welche Indikatoren laufen dem Absatz voraus, wie stark ist der Zusammenhang und wie "
-            "verändert er die Prognose.</p>"
-            "<p class='wp-hinweis'>Geplant: Korrelation und Vorlauf je Indikator, Einfluss auf die Prognose, "
-            "Szenarien für die nächsten sechs Monate.</p></div>", unsafe_allow_html=True)
+            "<p class='wp-hinweis'>Quelle der Indikatoren: Eurostat und harmonisierte Konjunkturumfragen der "
+            "EU-Kommission, je Marktbereich nach dessen Ländermix gewichtet. Verglichen wird die Veränderung zum "
+            "Vorjahr (gleitend 3 Monate), damit Saison und Trend keinen Scheinzusammenhang erzeugen. Für jeden "
+            "Vorlauf von 0 bis 18 Monaten wird gemessen, was der Indikator über die eigene Absatzentwicklung "
+            "hinaus erklärt. Belastbar heißt: gegen 999 Zufallsreihen signifikant, in beiden Hälften der Historie "
+            "und ohne die Jahre 2020 bis 2022 stabil; Hinweis heißt: schwächer, aber über alle Indikatoren hinweg unter 20 % Zufallswahrscheinlichkeit. Jeder Lauf wird archiviert; wiederholt bestätigte "
+            "Zusammenhänge gewinnen an Gewicht. Alle Berechnungen laufen im Prognoseskript, es werden keine "
+            "Absatzdaten an Dritte übermittelt.</p>", unsafe_allow_html=True)
 
 
 # ============================================================================
