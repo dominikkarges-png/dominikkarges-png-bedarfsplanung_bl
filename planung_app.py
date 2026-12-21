@@ -41,7 +41,7 @@ import plotly.graph_objects as go
 from plotly.colors import sample_colorscale
 import streamlit as st
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 warnings.filterwarnings("ignore", message="The 'generic' unit for NumPy timedelta", category=DeprecationWarning)
 
 # ============================================================================
@@ -267,9 +267,34 @@ def _engine() -> str:
         return "openpyxl"
 
 
+def _pruefe_excel(inhalt: bytes) -> None:
+    """Klare Meldung statt technischer Fehler, wenn die Datei kein lesbares xlsx ist."""
+    kopf = inhalt[:8]
+    if kopf.startswith(b"PK\x03\x04"):
+        return
+    if kopf.startswith(b"\xd0\xcf\x11\xe0"):
+        raise ValueError("Die Datei ist verschlüsselt. Meist hat Excel beim Öffnen oder Speichern eine "
+                         "Vertraulichkeitsbezeichnung mit Verschlüsselung gesetzt. Bitte die Ergebnisdatei direkt "
+                         "aus dem Ordner „03. Ergebnisse“ hochladen, ohne sie vorher in Excel zu öffnen und zu "
+                         "speichern, oder die Bezeichnung auf eine Stufe ohne Verschlüsselung setzen.")
+    if len(inhalt) == 0 or not inhalt.strip(b"\x00"):
+        raise ValueError("Die Datei ist leer. Vermutlich ist sie in OneDrive noch nicht vollständig "
+                         "synchronisiert. Bitte kurz warten und erneut hochladen.")
+    raise ValueError("Die Datei ist keine gültige Excel-Datei (xlsx). Bitte die Ergebnisdatei des "
+                     "Prognoseskripts aus dem Ordner „03. Ergebnisse“ hochladen.")
+
+
+def _excel_oeffnen(inhalt: bytes):
+    _pruefe_excel(inhalt)
+    try:
+        return pd.ExcelFile(io.BytesIO(inhalt), engine=_engine())
+    except Exception:
+        return pd.ExcelFile(io.BytesIO(inhalt), engine="openpyxl")   # Ersatzweg
+
+
 @st.cache_data(show_spinner="Prognose wird eingelesen ...", max_entries=2)
 def lese_prognose(inhalt: bytes) -> dict:
-    with pd.ExcelFile(io.BytesIO(inhalt), engine=_engine()) as xl:
+    with _excel_oeffnen(inhalt) as xl:
         fehlend = [s for s in APP_BLAETTER if s not in xl.sheet_names]
         if fehlend:
             raise ValueError("Die Datei enthält nicht die Datenblätter für die Planungs-App "
@@ -344,7 +369,7 @@ def aufbereiten(d: dict) -> dict:
 
 @st.cache_data(show_spinner=False, max_entries=2)
 def lese_planstand(inhalt: bytes) -> dict:
-    with pd.ExcelFile(io.BytesIO(inhalt), engine=_engine()) as xl:
+    with _excel_oeffnen(inhalt) as xl:
         if not {"APP_PLAN", "APP_STATUS", "APP_PLANMETA"} <= set(xl.sheet_names):
             raise ValueError("Die Datei ist kein Planstand dieser App. Bitte eine mit 'Planstand sichern' "
                              "erzeugte Excel hochladen.")
